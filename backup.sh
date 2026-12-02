@@ -5,18 +5,61 @@ set -o errexit -o nounset -o pipefail
 export AWS_PAGER=""
 
 # ── Sentry Cron Monitor check-ins (optional) ───────────────────────────────────────────────
-# Set SENTRY_CRONS_URL to the monitor's check-in URL, e.g.
-#   https://o<ORG_ID>.ingest.sentry.io/api/<PROJECT_ID>/cron/<MONITOR_SLUG>/<SENTRY_KEY>/
-# Sentry then alerts on a FAILED run (status=error) AND on a MISSED run (no check-in within the
-# monitor's schedule + margin) — the missed-run case is what catches a silently non-running
-# backup, which a plain exit-code notification cannot see.
-# Best-effort by design: a check-in never fails or delays the backup itself; an unset URL is a
-# no-op, so the backup keeps working with or without alerting configured.
+# Sentry alerts on a FAILED run (status=error), on a MISSED run (no check-in within the schedule
+# + checkin_margin) and on a run that never finishes (in_progress longer than max_runtime). The
+# missed-run case is what catches a backup that silently stopped running.
+#
+# Where check-ins go (first one set wins):
+#   SENTRY_CRONS_URL  the monitor's full check-in URL, as Sentry's Crons setup page shows it:
+#                     https://o<ORG>.ingest.<region>.sentry.io/api/<PROJECT>/cron/<SLUG>/<KEY>/
+#   SENTRY_DSN        a project DSN; the URL is built from it with SENTRY_MONITOR_SLUG
+#                     (default checkam-db-backup, the monitor that already exists)
+# Neither set = no check-ins at all.
+#
+# Every check-in sends monitor_config, so Sentry creates the monitor on the first run, or
+# brings an existing one's settings in line with this file. Keep SENTRY_SCHEDULE equal to the
+# Render cron schedule (UTC).
+#
+# Best-effort by design: a check-in never fails the backup. curl has a 10 s cap and any problem
+# is logged as a warning (status only, never the URL: it holds the project key).
+SENTRY_SCHEDULE="${SENTRY_SCHEDULE:-0 3 * * *}"
+
+sentry_crons_url() {
+    if [ -n "${SENTRY_CRONS_URL:-}" ]; then
+        echo "$SENTRY_CRONS_URL"
+        return
+    fi
+    local dsn="${SENTRY_DSN:-}"
+    # https://<public_key>@<host>/<project_id>
+    if [[ "$dsn" =~ ^(https?)://([^:@/]+)(:[^@/]*)?@([^/]+)/(.+/)?([0-9]+)/?$ ]]; then
+        local scheme="${BASH_REMATCH[1]}" key="${BASH_REMATCH[2]}" host="${BASH_REMATCH[4]}"
+        local path="${BASH_REMATCH[5]}" project="${BASH_REMATCH[6]}"
+        echo "${scheme}://${host}/${path}api/${project}/cron/${SENTRY_MONITOR_SLUG:-checkam-db-backup}/${key}/"
+    elif [ -n "$dsn" ]; then
+        echo "Warning: SENTRY_DSN is not a valid DSN; skipping Sentry check-ins." >&2
+    fi
+}
+SENTRY_URL="$(sentry_crons_url)"
+
+# One id per run links in_progress to its ok/error. /proc is there on Render's Linux hosts;
+# without it, Sentry pairs the closing check-in with the open one by itself.
+SENTRY_CHECK_IN_ID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)"
+
 sentry_checkin() {
     local status="$1"
-    local url="${SENTRY_CRONS_URL:-}"
-    [ -n "$url" ] || return 0
-    curl -sf -m 10 -o /dev/null "${url}?status=${status}" || true
+    [ -n "$SENTRY_URL" ] || return 0
+    local id_field=""
+    [ -z "$SENTRY_CHECK_IN_ID" ] || id_field="\"check_in_id\": \"${SENTRY_CHECK_IN_ID}\", "
+    local body
+    body="{${id_field}\"status\": \"${status}\", \"monitor_config\": {\"schedule\": {\"type\": \"crontab\", \"value\": \"${SENTRY_SCHEDULE}\"}, \"timezone\": \"UTC\", \"checkin_margin\": 30, \"max_runtime\": 60, \"failure_issue_threshold\": 1, \"recovery_threshold\": 1}}"
+    local code
+    code="$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST \
+        -H 'Content-Type: application/json' --data-raw "$body" "$SENTRY_URL" || true)"
+    case "$code" in
+        2??) ;;
+        *) echo "Warning: Sentry check-in '${status}' was not accepted (HTTP ${code:-none})." >&2 ;;
+    esac
+    return 0
 }
 
 # errexit fires on the first failed command, so any real failure exits non-zero. main() sends
@@ -26,6 +69,9 @@ report_failure_on_error() {
     [ "$rc" -eq 0 ] || sentry_checkin error
 }
 trap report_failure_on_error EXIT
+# A stop by signal exits non-zero, so the EXIT trap reports it as a failure too.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 s3() {
     aws s3 --region "$AWS_REGION" "$@"
