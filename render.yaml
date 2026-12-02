@@ -33,3 +33,7 @@ services:
       # For example, 3.20
       - key: ALPINE_VERSION
         value: "3.20"
+      # Sentry Cron Monitor check-ins (optional; see the top of backup.sh).
+      # The monitor's check-in URL, or leave it out and set SENTRY_DSN instead.
+      - key: SENTRY_CRONS_URL
+        sync: false
